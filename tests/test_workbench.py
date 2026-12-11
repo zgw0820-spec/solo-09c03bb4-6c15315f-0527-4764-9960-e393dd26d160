@@ -33,6 +33,10 @@ from app.segment import (parse_bytes, SegmentError, REASON_BAD_MAGIC,
                          REASON_TRUNCATED, REASON_BAD_GZIP,
                          WARN_LOW_EPOCH)
 from app.compaction import plan_compaction
+from app.recovery import (plan_recovery, RecoveryError, parse_epoch_table,
+                          expected_epoch, REASON_HALF_HEADER,
+                          REASON_HALF_BATCH, REASON_LEADER_EPOCH,
+                          REASON_CATCHUP_CONTENT, REASON_CATCHUP_OFFSET)
 from app.server import build_server
 
 
@@ -199,6 +203,176 @@ class SampleValidationTests(unittest.TestCase):
         raw = build_batch([Record(0, 0, b"k", big)])
         view = parse_bytes(raw)
         self.assertEqual(view.fatal["reason"], "BATCH_TOO_LARGE")
+
+
+# ---------------------------------------------------------------------------
+# Replica recovery
+# ---------------------------------------------------------------------------
+
+def _sample(name):
+    return next(builder for n, _t, _d, builder in sample_mod.SAMPLES
+                if n == name)
+
+
+class EpochTableTests(unittest.TestCase):
+    def test_parse_and_expected_epoch(self):
+        table = parse_epoch_table([[0, 0], [10, 3], [20, 7]])
+        self.assertEqual(expected_epoch(table, 0), 0)
+        self.assertEqual(expected_epoch(table, 9), 0)
+        self.assertEqual(expected_epoch(table, 10), 3)
+        self.assertEqual(expected_epoch(table, 25), 7)
+        self.assertEqual(parse_epoch_table(
+            [{"start_offset": 0, "leader_epoch": 2}]), [(0, 2)])
+
+    def test_invalid_tables_rejected(self):
+        with self.assertRaises(ValueError):
+            parse_epoch_table([[5, 0], [5, 1]])      # not increasing
+        with self.assertRaises(ValueError):
+            parse_epoch_table([[0, 5], [6, 2]])      # epoch decreases
+        with self.assertRaises(ValueError):
+            parse_epoch_table([[0, -1]])
+        with self.assertRaises(ValueError):
+            parse_epoch_table("nope")
+
+
+class RecoveryTests(unittest.TestCase):
+    def test_half_written_header_is_trimmed(self):
+        blob = _sample("recover-half-tail")()
+        plan = plan_recovery(source_bytes=blob)
+        try:
+            report = plan.report()
+            self.assertTrue(report["changed"])
+            self.assertEqual(report["truncation"]["reason"],
+                             REASON_HALF_HEADER)
+            self.assertEqual(report["truncated_bytes"], 40)
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, "out.log")
+                plan.write(out)
+                raw = open(out, "rb").read()
+        finally:
+            plan.close()
+        self.assertEqual(raw, blob[:-40])
+        # The committed view of the surviving prefix is untouched.
+        before = parse_bytes(blob)
+        after = parse_bytes(raw)
+        self.assertIsNone(after.fatal)
+        self.assertEqual(len(before.batches), len(after.batches))
+        self.assertEqual({(r.key, r.value) for r in before.committed_kv()},
+                         {(r.key, r.value) for r in after.committed_kv()})
+
+    def test_half_written_batch_is_trimmed(self):
+        good = sample_mod.build_good_segment()
+        full = build_batch([Record(19, 1, b"k", b"v" * 2000)],
+                           base_offset=19)
+        blob = good + full[:len(full) // 2]
+        plan = plan_recovery(source_bytes=blob)
+        try:
+            report = plan.report()
+            self.assertEqual(report["truncation"]["reason"],
+                             REASON_HALF_BATCH)
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, "out.log")
+                plan.write(out)
+                raw = open(out, "rb").read()
+        finally:
+            plan.close()
+        self.assertEqual(raw, good)
+
+    def test_corruption_is_never_trimmed(self):
+        for name in ("bad-magic", "bad-crc", "offset-regression",
+                     "bad-control", "bad-gzip"):
+            with self.assertRaises(RecoveryError, msg=name) as ctx:
+                plan_recovery(source_bytes=_sample(name)())
+            self.assertIsNotNone(ctx.exception.reason)
+
+    def test_epoch_mismatch_truncates_from_first_bad_batch(self):
+        blob = _sample("recover-fork")()
+        plan = plan_recovery(source_bytes=blob, epoch_table=[[0, 0], [6, 1]])
+        try:
+            report = plan.report()
+            self.assertEqual(report["truncation"]["reason"],
+                             REASON_LEADER_EPOCH)
+            self.assertEqual(report["truncation"]["base_offset"], 6)
+            self.assertEqual(
+                report["truncation"]["complete_batches_dropped"], 2)
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, "out.log")
+                plan.write(out)
+                raw = open(out, "rb").read()
+        finally:
+            plan.close()
+        view = parse_bytes(raw)
+        self.assertIsNone(view.fatal)
+        self.assertEqual([b.base_offset for b in view.batches],
+                         [0, 2, 4, 5])
+        self.assertEqual(view.next_offset, 6)
+
+    def test_catchup_skips_duplicates_and_appends(self):
+        fork = _sample("recover-fork")()
+        catchup = _sample("recover-catchup")()
+        plan = plan_recovery(source_bytes=fork, epoch_table=[[0, 0], [6, 1]],
+                             catchup_bytes=catchup)
+        try:
+            report = plan.report()
+            self.assertEqual(report["adopted_batches"], 3)
+            self.assertEqual(len(report["skipped_duplicates"]), 1)
+            self.assertEqual(report["skipped_duplicates"][0]["base_offset"], 0)
+            with tempfile.TemporaryDirectory() as td:
+                out = os.path.join(td, "out.log")
+                plan.write(out)
+                raw = open(out, "rb").read()
+        finally:
+            plan.close()
+        view = parse_bytes(raw)
+        self.assertIsNone(view.fatal, view.fatal)
+        self.assertEqual([b.base_offset for b in view.batches],
+                         [0, 2, 4, 5, 6, 7, 9])
+        kv = {r.key: r.value for r in view.committed_kv()}
+        self.assertEqual(kv[b"shape"], b"hexagon")
+        self.assertEqual(kv[b"temp"], b"hot")
+        txns = {(t.producer_id, t.producer_epoch): t
+                for t in view.transaction_list()}
+        self.assertEqual(txns[(100, 1)].state, "COMMITTED")
+
+    def test_catchup_conflicts_are_reported(self):
+        good = sample_mod.build_good_segment()
+        # Same offset, different bytes.
+        conflict = build_batch([Record(0, 123, b"color", b"purple"),
+                                Record(1, 124, b"shape", b"round")])
+        with self.assertRaises(RecoveryError) as ctx:
+            plan_recovery(source_bytes=good, catchup_bytes=conflict)
+        self.assertEqual(ctx.exception.reason, REASON_CATCHUP_CONTENT)
+        self.assertEqual(ctx.exception.offset, 0)
+        # New batch below the last kept offset.
+        late = build_batch([Record(5, 1, b"q", b"z")], base_offset=5)
+        with self.assertRaises(RecoveryError) as ctx:
+            plan_recovery(source_bytes=good, catchup_bytes=late)
+        self.assertEqual(ctx.exception.reason, REASON_CATCHUP_OFFSET)
+        # A catch-up batch must also respect the epoch table.
+        wrong_epoch = build_batch([Record(50, 1, b"n", b"m")],
+                                  base_offset=50,
+                                  partition_leader_epoch=1)
+        with self.assertRaises(RecoveryError):
+            plan_recovery(source_bytes=good, epoch_table=[[0, 0], [10, 5]],
+                          catchup_bytes=wrong_epoch)
+
+    def test_failed_recovery_leaves_source_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            path = os.path.join(td, "bad.log")
+            blob = sample_mod.build_bad_crc_segment()
+            open(path, "wb").write(blob)
+            with self.assertRaises(RecoveryError):
+                plan_recovery(source_path=path)
+            self.assertEqual(open(path, "rb").read(), blob)
+            self.assertEqual(os.listdir(td), ["bad.log"])
+
+    def test_good_segment_needs_no_recovery(self):
+        plan = plan_recovery(source_bytes=(
+            sample_mod.build_good_segment()))
+        try:
+            self.assertFalse(plan.report()["changed"])
+        finally:
+            plan.close()
 
 
 # ---------------------------------------------------------------------------
@@ -465,6 +639,183 @@ class ServerTests(unittest.TestCase):
         self.assertEqual(status, 201, raw)
         payload = json.loads(raw)
         self.assertEqual(payload["summary"]["batch_count"], 13)
+
+    # -- snapshots -------------------------------------------------------
+    def test_07_snapshot_frozen_and_downloadable(self):
+        status, _, raw = self._req(
+            "/api/samples/good-interleaved/mount", "POST", {})
+        self.assertEqual(status, 201)
+        mid = json.loads(raw)["id"]
+        status, _, raw = self._req(
+            "/api/mounts/%s/snapshots" % mid, "POST", {"name": "before"})
+        self.assertEqual(status, 201, raw)
+        snap = json.loads(raw)
+        self.assertEqual(snap["summary"]["batch_count"], 13)
+        self.assertTrue(snap["committed"])
+        self.assertTrue(snap["batches"])
+        self.assertFalse(snap["batches_truncated"])
+        # Download the captured segment and a Range slice.
+        status, headers, full = self._req(snap["download_url"])
+        self.assertEqual(status, 200)
+        self.assertEqual(len(full), snap["size"])
+        status, headers, part = self._req(
+            snap["download_url"], headers={"Range": "bytes=10-19"})
+        self.assertEqual(status, 206)
+        self.assertEqual(part, full[10:20])
+        # Recovery, offset edits and compaction leave the snapshot intact.
+        status, _, _ = self._req(
+            "/api/mounts/%s/groups/default" % mid, "PUT", {"offset": 3})
+        self.assertEqual(status, 200)
+        status, _, _ = self._req(
+            "/api/mounts/%s/compact" % mid, "POST", {"group": "default"})
+        self.assertEqual(status, 201)
+        status, _, raw = self._req("/api/snapshots/%s" % snap["id"])
+        self.assertEqual(status, 200)
+        frozen = json.loads(raw)
+        self.assertEqual(frozen["summary"], snap["summary"])
+        self.assertEqual(frozen["committed"], snap["committed"])
+        status, _, again = self._req(snap["download_url"])
+        self.assertEqual(again, full)
+
+    def test_08_snapshot_survives_unmount_and_delete_after_download(self):
+        status, _, raw = self._req(
+            "/api/samples/good-interleaved/mount", "POST", {})
+        mid = json.loads(raw)["id"]
+        status, _, raw = self._req(
+            "/api/mounts/%s/snapshots" % mid, "POST", {})
+        snap = json.loads(raw)
+        path = snap["download_url"]
+        status, _, _ = self._req("/api/mounts/%s" % mid, "DELETE")
+        self.assertEqual(status, 200)
+        # Snapshot still listed and downloadable after the mount is gone.
+        status, _, raw = self._req("/api/snapshots")
+        self.assertIn(snap["id"],
+                      [s["id"] for s in json.loads(raw)["snapshots"]])
+        resp = urllib.request.urlopen(self.base + path, timeout=10)
+        first = resp.read(32)
+        status, _, _ = self._req("/api/snapshots/%s" % snap["id"],
+                                 "DELETE")
+        self.assertEqual(status, 200)
+        rest = resp.read()
+        resp.close()
+        arch = os.path.join(self.data_dir, "snapshots", snap["id"] + ".log")
+        if os.path.exists(arch):
+            expected = open(arch, "rb").read()
+        else:
+            expected = first + rest
+        self.assertEqual(first + rest, expected)
+        status, _, _ = self._req(path)
+        self.assertEqual(status, 404)
+
+    def test_09_recovery_plan_apply_and_epoch_rollback(self):
+        status, _, raw = self._req(
+            "/api/samples/recover-fork/mount", "POST", {})
+        self.assertEqual(status, 201, raw)
+        mount = json.loads(raw)
+        mid = mount["id"]
+        self.assertEqual(mount["leader_epochs"], [[0, 0], [6, 1]])
+        # A consumer position above the fork point.
+        status, _, raw = self._req(
+            "/api/mounts/%s/groups/g1" % mid, "PUT", {"offset": 8})
+        self.assertEqual(status, 200)
+        # Plan first: the source is untouched.
+        status, _, raw = self._req(
+            "/api/mounts/%s/recover/plan" % mid, "POST",
+            {"leader_epochs": [[0, 0], [6, 1]]})
+        self.assertEqual(status, 200, raw)
+        plan = json.loads(raw)
+        self.assertTrue(plan["ok"])
+        self.assertFalse(plan["applied"])
+        self.assertEqual(plan["truncation"]["base_offset"], 6)
+        status, _, raw = self._req("/api/mounts/%s" % mid)
+        self.assertEqual(json.loads(raw)["summary"]["batch_count"], 6)
+        # Catch-up sample is downloadable for the UI.
+        status, _, catchup_raw = self._req(
+            "/api/samples/recover-catchup/download")
+        self.assertEqual(status, 200)
+        import base64 as _b64
+        status, _, raw = self._req(
+            "/api/mounts/%s/recover" % mid, "POST",
+            {"leader_epochs": [[0, 0], [6, 1]],
+             "catchup": _b64.b64encode(catchup_raw).decode()})
+        self.assertEqual(status, 200, raw)
+        report = json.loads(raw)
+        self.assertTrue(report["applied"])
+        self.assertEqual(report["adopted_batches"], 3)
+        # Higher group position rewound to the truncation base offset.
+        self.assertEqual(report["groups"]["g1"], 6)
+        self.assertEqual(report["rolled_back_groups"]["g1"],
+                         {"from": 8, "to": 6})
+        status, _, raw = self._req("/api/mounts/%s/batches" % mid)
+        batches = json.loads(raw)["batches"]
+        self.assertEqual([b["base_offset"] for b in batches],
+                         [0, 2, 4, 5, 6, 7, 9])
+
+    def test_10_recovery_refusal_is_reported_and_state_unchanged(self):
+        status, _, raw = self._req(
+            "/api/samples/bad-crc/mount", "POST", {})
+        mid = json.loads(raw)["id"]
+        status, _, raw = self._req(
+            "/api/mounts/%s/recover" % mid, "POST", {})
+        self.assertEqual(status, 409)
+        payload = json.loads(raw)
+        self.assertFalse(payload["ok"])
+        self.assertEqual(payload["detail"]["reason"], REASON_CRC)
+        self.assertEqual(payload["detail"]["batch_index"], 1)
+        status, _, raw = self._req("/api/mounts/%s" % mid)
+        self.assertEqual(json.loads(raw)["summary"]["fatal"]["reason"],
+                         REASON_CRC)
+
+    def test_11_recovery_half_tail_sample(self):
+        status, _, raw = self._req(
+            "/api/samples/recover-half-tail/mount", "POST", {})
+        mid = json.loads(raw)["id"]
+        status, _, raw = self._req(
+            "/api/mounts/%s/recover" % mid, "POST", {})
+        self.assertEqual(status, 200, raw)
+        report = json.loads(raw)
+        self.assertEqual(report["truncated_bytes"], 40)
+        self.assertIsNone(report["summary"]["fatal"])
+
+
+class PersistenceTests(unittest.TestCase):
+    def test_restart_keeps_mounts_offsets_snapshots_and_cleans_temp(self):
+        from app.store import Store
+        with tempfile.TemporaryDirectory() as td:
+            data = os.path.join(td, "data")
+            sample_dir = os.path.join(td, "samples")
+            manifest = sample_mod.generate_all(sample_dir)
+            store = Store(data)
+            mount = store.mount_sample(
+                os.path.join(sample_dir, "recover-fork.log"),
+                "recover-fork")
+            store.set_leader_epochs(mount.id, [[0, 0], [6, 1]])
+            store.set_group_offset(mount.id, "g", 3)
+            snap = store.create_snapshot(mount.id, name="keep")
+            # Simulate interrupted writes left behind by a crash.
+            open(os.path.join(data, "mounts", "junk.log.tmp"), "wb").write(b"x")
+            open(os.path.join(data, "snapshots", "junk.log.tmp"), "wb").write(b"x")
+            store.shutdown()
+
+            store2 = Store(data)
+            try:
+                mounts = store2.list_mounts()
+                self.assertEqual([m.id for m in mounts], [mount.id])
+                self.assertEqual(mounts[0].groups["g"], 3)
+                self.assertEqual(mounts[0].leader_epochs,
+                                 [(0, 0), (6, 1)])
+                snaps = store2.list_snapshots()
+                self.assertEqual([s.id for s in snaps], [snap.id])
+                self.assertTrue(os.path.exists(snaps[0].path))
+                self.assertEqual(snaps[0].to_dict(include_meta=True)
+                                 ["summary"]["batch_count"], 6)
+                # Temp fragments cleaned from every data directory.
+                for sub in ("mounts", "snapshots", "jobs", "uploads"):
+                    names = os.listdir(os.path.join(data, sub))
+                    self.assertFalse([n for n in names
+                                      if n.endswith(".tmp")], sub)
+            finally:
+                store2.shutdown()
 
 
 # ---------------------------------------------------------------------------

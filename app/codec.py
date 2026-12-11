@@ -400,12 +400,58 @@ def read_batch(buf, start: int) -> Batch:
     return batch
 
 
+_FULL_HEADER = struct.Struct(">qiiBIh i q q q h i i")
+
+
 def expected_crc(raw) -> int:
     """CRC32C of a serialized batch, computed over bytes 21..end.
 
     Accepts a bytes-like object (including memoryview / mmap slices).
     """
     return crc32c(raw[21:])
+
+
+def header_values(buf, start: int):
+    """Return the 14 on-disk header scalars of the batch at *start*.
+
+    Mirrors :class:`Batch`'s property order:
+    baseOffset, batchLength, partitionLeaderEpoch, magic, crc, attributes,
+    lastOffsetDelta, baseTimestamp, maxTimestamp, producerId,
+    producerEpoch, baseSequence, recordsCount (13 values gathered here
+    plus magic handled separately), so recovery can compare fields cheaply.
+    """
+    if start + HEADER_SIZE > len(buf):
+        raise CodecError("truncated batch header")
+    fields = _FULL_HEADER.unpack_from(buf, start)
+    # fields: baseOffset, length, leaderEpoch, magic, crc, attributes,
+    #         lastOffsetDelta, baseTimestamp, maxTimestamp, producerId,
+    #         producerEpoch, baseSequence, recordsCount
+    return {
+        "base_offset": fields[0],
+        "length": fields[1],
+        "leader_epoch": fields[2],
+        "magic": fields[3],
+        "crc": fields[4],
+        "attributes": fields[5],
+        "last_offset_delta": fields[6],
+        "base_timestamp": fields[7],
+        "max_timestamp": fields[8],
+        "producer_id": fields[9],
+        "producer_epoch": fields[10],
+        "base_sequence": fields[11],
+        "records_count": fields[12],
+    }
+
+
+def verify_crc(buf, start: int) -> bool:
+    """True when the stored CRC32C matches the batch bytes at *start*."""
+    length = _HEADER_PREFIX.unpack_from(buf, start)[1]
+    total = length + LENGTH_DELTA
+    end = start + total
+    if end > len(buf):
+        return False
+    stored = struct.unpack_from(">I", buf, start + 17)[0]
+    return expected_crc(memoryview(buf)[start:end]) == stored
 
 
 def make_control_record(marker_type: int, coordinator_epoch: int =0,

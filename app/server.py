@@ -6,6 +6,7 @@ no third-party runtime dependency.  All state-changing endpoints go through
 job files and are unaffected by later offset edits or unmounts.
 """
 
+import base64
 import json
 import os
 from http import HTTPStatus
@@ -16,6 +17,7 @@ from .samples import generate_all
 from .store import Store, MAX_UPLOAD_BYTES
 from .compaction import plan_compaction
 from .segment import SegmentView
+from .recovery import (RecoveryError, plan_recovery, parse_epoch_table)
 from .codec import control_marker, CONTROL_COMMIT, CONTROL_ABORT
 
 DATA_DIR = os.environ.get("WORKBENCH_DATA", "/data")
@@ -123,7 +125,26 @@ def mount_to_dict(mount):
         "groups": dict(mount.groups),
         "transactions": [t.to_dict() for t in view.transaction_list()],
         "max_producer_epoch": view.max_epoch,
+        "leader_epochs": [list(e) for e in mount.leader_epochs],
+        "recoverable": _recoverable(view),
     }
+
+
+def _recoverable(view):
+    """True when the only fatal problem is a half-written tail."""
+    if view.fatal is None:
+        return False
+    reason = view.fatal.get("reason")
+    if reason not in ("TRUNCATED_TAIL", "BATCH_OUT_OF_BOUNDS"):
+        return False
+    try:
+        plan = plan_recovery(source_bytes=view.buf)
+        try:
+            return plan.changed
+        finally:
+            plan.close()
+    except Exception:
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -199,7 +220,7 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response(
                     {"samples": self.server.manifest})
             if path.startswith("/api/samples/"):
-                return self._handle_sample_mount(path)
+                return self._handle_sample_get(path)
             if path == "/api/mounts":
                 return self.json_response(
                     {"mounts": [mount_to_dict(m)
@@ -208,6 +229,12 @@ class Handler(BaseHTTPRequestHandler):
                 return self.json_response(
                     {"jobs": [j.to_dict()
                               for j in self.server.store.list_jobs()]})
+            if path == "/api/snapshots":
+                return self.json_response(
+                    {"snapshots": [s.to_dict() for s in
+                                   self.server.store.list_snapshots()]})
+            if path.startswith("/api/snapshots/"):
+                return self._route_snapshot_get(path)
             if path.startswith("/api/mounts/"):
                 return self._route_mount_get(path, query)
             if path.startswith("/api/jobs/"):
@@ -229,6 +256,15 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/samples/"):
                 return self._handle_sample_mount(path)
             if path.startswith("/api/mounts/") and \
+                    path.endswith("/recover/plan"):
+                return self._handle_recover_plan(path)
+            if path.startswith("/api/mounts/") and \
+                    path.endswith("/recover"):
+                return self._handle_recover(path)
+            if path.startswith("/api/mounts/") and \
+                    path.endswith("/snapshots"):
+                return self._handle_snapshot_create(path)
+            if path.startswith("/api/mounts/") and \
                     path.endswith("/compact"):
                 return self._handle_compact(path)
             return self.error_response(HTTPStatus.NOT_FOUND,
@@ -249,6 +285,9 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/mounts/") and \
                     "/groups/" in path:
                 return self._handle_group_put(path)
+            if path.startswith("/api/mounts/") and \
+                    path.endswith("/leader-epochs"):
+                return self._handle_leader_epochs_put(path)
             return self.error_response(HTTPStatus.NOT_FOUND,
                                        "unknown endpoint %s" % path)
         except ValueError as exc:
@@ -261,12 +300,20 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         parts = [p for p in path.split("/") if p]
+        # A download opened before the delete keeps its own descriptor and
+        # may finish; the registry entry goes away immediately.
         if len(parts) == 3 and parts[:2] == ["api", "mounts"]:
             ok = self.server.store.unmount(parts[2])
             if not ok:
                 return self.error_response(HTTPStatus.NOT_FOUND,
                                            "mount not found")
             return self.json_response({"unmounted": parts[2]})
+        if len(parts) == 3 and parts[:2] == ["api", "snapshots"]:
+            ok = self.server.store.delete_snapshot(parts[2])
+            if not ok:
+                return self.error_response(HTTPStatus.NOT_FOUND,
+                                           "snapshot not found")
+            return self.json_response({"deleted": parts[2]})
         return self.error_response(HTTPStatus.NOT_FOUND, "unknown endpoint")
 
     # -- mount sub-routes ------------------------------------------------
@@ -319,7 +366,116 @@ class Handler(BaseHTTPRequestHandler):
                     fatal=view.fatal)
             plan = plan_compaction(view, offset)
             return self.json_response(plan.to_dict())
+        if sub == "snapshots":
+            return self.json_response({
+                "snapshots": [s.to_dict()
+                              for s in self.server.store.list_snapshots(
+                                  mount_id)]})
         raise KeyError(sub)
+
+    # -- recovery --------------------------------------------------------
+    def _recover_inputs(self, body, mount):
+        """Extract (epoch_table, catchup_bytes) from a recovery request."""
+        if "leader_epochs" in body:
+            table = parse_epoch_table(body["leader_epochs"])
+        else:
+            table = None            # fall back to the mount's hint table
+        catchup = body.get("catchup")
+        catchup_bytes = None
+        if catchup is not None:
+            if isinstance(catchup, str):
+                if catchup.strip():
+                    try:
+                        catchup_bytes = base64.b64decode(catchup,
+                                                         validate=True)
+                    except Exception:
+                        raise ValueError("catchup must be base64 text")
+            elif isinstance(catchup, dict) and "base64" in catchup:
+                try:
+                    catchup_bytes = base64.b64decode(
+                        catchup["base64"], validate=True)
+                except Exception:
+                    raise ValueError("catchup.base64 is not valid base64")
+            else:
+                raise ValueError(
+                    "catchup must be a base64 string")
+        return table, catchup_bytes
+
+    def _handle_recover_plan(self, path):
+        parts = [p for p in path.split("/") if p]
+        mount = self._mount_or_404(parts[2])
+        body = self.read_json() if \
+            int(self.headers.get("Content-Length", 0)) > 0 else {}
+        table, catchup_bytes = self._recover_inputs(body, mount)
+        try:
+            plan = plan_recovery(
+                source_path=mount.source_path,
+                epoch_table=table if table is not None
+                else mount.leader_epochs,
+                catchup_bytes=catchup_bytes)
+        except RecoveryError as exc:
+            return self.json_response(
+                {"ok": False, "error": exc.message,
+                 "detail": exc.to_dict()}, HTTPStatus.CONFLICT)
+        try:
+            report = plan.report()
+        finally:
+            plan.close()
+        report["ok"] = True
+        report["applied"] = False
+        report["rollback_base_offset"] = plan.truncation_base_offset
+        return self.json_response(report)
+
+    def _handle_recover(self, path):
+        parts = [p for p in path.split("/") if p]
+        mount = self._mount_or_404(parts[2])
+        body = self.read_json() if \
+            int(self.headers.get("Content-Length", 0)) > 0 else {}
+        table, catchup_bytes = self._recover_inputs(body, mount)
+        try:
+            report = self.server.store.recover_mount(
+                mount.id,
+                leader_epochs=table,
+                catchup_bytes=catchup_bytes,
+                persist_epochs=table is not None)
+        except RecoveryError as exc:
+            return self.json_response(
+                {"ok": False, "error": exc.message,
+                 "detail": exc.to_dict()}, HTTPStatus.CONFLICT)
+        report["ok"] = True
+        return self.json_response(report)
+
+    def _handle_leader_epochs_put(self, path):
+        parts = [p for p in path.split("/") if p]
+        mount_id = parts[2]
+        body = self.read_json()
+        table = self.server.store.set_leader_epochs(
+            mount_id, body.get("leader_epochs", body))
+        return self.json_response({"leader_epochs": table})
+
+    # -- snapshots -------------------------------------------------------
+    def _handle_snapshot_create(self, path):
+        parts = [p for p in path.split("/") if p]
+        mount_id = parts[2]
+        body = self.read_json() if \
+            int(self.headers.get("Content-Length", 0)) > 0 else {}
+        snap = self.server.store.create_snapshot(
+            mount_id, name=body.get("name"))
+        return self.json_response(snap.to_dict(include_meta=True),
+                                  HTTPStatus.CREATED)
+
+    def _route_snapshot_get(self, path):
+        parts = [p for p in path.split("/") if p]
+        snap_id = parts[2]
+        snap = self.server.store.get_snapshot(snap_id)
+        if snap is None:
+            raise KeyError(snap_id)
+        if len(parts) == 3:
+            return self.json_response(snap.to_dict(include_meta=True))
+        if parts[3] == "download":
+            return self._stream_file(
+                snap.path, "%s-snapshot.log" % snap_id)
+        raise KeyError(parts[3])
 
     def _handle_group_put(self, path):
         parts = [p for p in path.split("/") if p]
@@ -363,7 +519,17 @@ class Handler(BaseHTTPRequestHandler):
                 not os.path.exists(job.path):
             return self.error_response(HTTPStatus.CONFLICT,
                                        "job has no export file")
-        file_size = os.path.getsize(job.path)
+        return self._stream_file(
+            job.path, "%s-compacted.log" % job.mount_id)
+
+    def _stream_file(self, path, filename):
+        """Stream *path* with HTTP Range support in 1 MiB chunks.
+
+        The file handle is opened per request, so deleting the registry
+        entry (snapshot) or the mount after the transfer started never
+        truncates an in-flight download.
+        """
+        file_size = os.path.getsize(path)
         start, end = 0, file_size - 1
         range_header = self.headers.get("Range")
         status = HTTPStatus.OK
@@ -375,7 +541,8 @@ class Handler(BaseHTTPRequestHandler):
                 end = int(e) if e else file_size - 1
                 end = min(end, file_size - 1)
                 if start > end or start >= file_size:
-                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self.send_response(
+                        HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
                     self.send_header("Content-Range",
                                      "bytes */%d" % file_size)
                     self.end_headers()
@@ -387,8 +554,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(status)
         self.send_header("Content-Type", "application/octet-stream")
         self.send_header("Content-Disposition",
-                         'attachment; filename="%s-compacted.log"'
-                         % job.mount_id)
+                         'attachment; filename="%s"' % filename)
         self.send_header("Accept-Ranges", "bytes")
         self.send_header("Content-Length", str(length))
         if status == HTTPStatus.PARTIAL_CONTENT:
@@ -396,8 +562,8 @@ class Handler(BaseHTTPRequestHandler):
                              "bytes %d-%d/%d" % (start, end, file_size))
         self.end_headers()
         # Stream in 1 MiB chunks; the open file handle stays valid even if
-        # the mount is unmounted while the transfer is in flight.
-        with open(job.path, "rb") as fh:
+        # the registry entry is removed while the transfer is in flight.
+        with open(path, "rb") as fh:
             fh.seek(start)
             remaining = length
             while remaining > 0:
@@ -408,6 +574,17 @@ class Handler(BaseHTTPRequestHandler):
                 remaining -= len(chunk)
 
     # -- upload ----------------------------------------------------------
+    def _handle_sample_get(self, path):
+        parts = [p for p in path.split("/") if p]
+        if len(parts) != 4 or parts[3] != "download":
+            raise KeyError(path)
+        entry = next((s for s in self.server.manifest
+                      if s["name"] == parts[2]), None)
+        if entry is None:
+            raise KeyError(parts[2])
+        sample_path = os.path.join(self.server.sample_dir, entry["file"])
+        return self._stream_file(sample_path, entry["file"])
+
     def _handle_sample_mount(self, path):
         parts = [p for p in path.split("/") if p]
         name = parts[2]
@@ -417,6 +594,12 @@ class Handler(BaseHTTPRequestHandler):
             raise KeyError(name)
         sample_path = os.path.join(self.server.sample_dir, entry["file"])
         mount = self.server.store.mount_sample(sample_path, name)
+        if entry.get("leader_epochs"):
+            # Seed the optional epoch hint table only when the sample has
+            # not overridden one already (e.g. preserved across restart).
+            if not mount.leader_epochs:
+                self.server.store.set_leader_epochs(
+                    mount.id, entry["leader_epochs"])
         return self.json_response(mount_to_dict(mount),
                                   HTTPStatus.CREATED)
 

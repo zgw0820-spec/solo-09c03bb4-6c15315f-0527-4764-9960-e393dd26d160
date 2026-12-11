@@ -225,6 +225,92 @@ def build_gzip_bad_segment():
     return bytes(raw)
 
 
+SAMPLE_LEADER_EPOCHS = {
+    "recover-half-tail": [[0, 0]],
+    "recover-fork": [[0, 0], [6, 1]],
+}
+
+
+class RecoverySample(bytes):
+    """Bytes subclass carrying the optional leader-epoch hint for a sample."""
+
+    leader_epochs = ()
+
+
+def _with_epochs(data, table):
+    sample = RecoverySample(data)
+    sample.leader_epochs = [tuple(e) for e in table]
+    return sample
+
+
+def build_half_tail_recovery_sample():
+    """Clean prefix, a fully written batch and a half-written tail batch.
+
+    Batch 0-1 are plain, batch 2 is a committed transaction (data + COMMIT),
+    batch 3 is complete, then a legal batch header declares 2 KiB that never
+    arrived.  Recovery trims exactly the half-written tail; offsets and the
+    committed view of the surviving prefix are unchanged.
+    """
+    parts = [
+        data_batch([rec(0, "color", "blue"), rec(1, "shape", "square")]),
+        data_batch([rec(2, "color", "green")], compression=COMPRESSION_GZIP),
+        marker_batch(3, 0, 0, CONTROL_COMMIT),
+    ]
+    # Keep only the first 40 bytes (baseOffset + length + partial magic) of
+    # the next batch so the tail is "header not fully written".
+    half = data_batch([rec(4, "temp", "warm")])
+    return b"".join(parts) + half[:40]
+
+
+def build_fork_recovery_sample():
+    """Two leader epochs; the old leader's batch waits past the epoch cut.
+
+    Epoch 0 owns offsets 0-5.  Offset 6 onward belongs to the new leader
+    (epoch 1), but the segment still carries an epoch-0 batch at offset 6
+    and a *complete* committed transaction at 7-8 written by the old leader.
+    With the epoch table [[0,0],[6,1]] recovery truncates from offset 6 and
+    rewinds any group position above it, so the stale fork cannot resurface.
+    """
+    parts = [
+        data_batch([rec(0, "color", "blue"), rec(1, "shape", "square")],
+                   leader_epoch=0),
+        data_batch([rec(2, "color", "green"), rec(3, "taste", "sour")],
+                   leader_epoch=0),
+        data_batch([rec(4, "shape", "circle")], leader_epoch=0,
+                   producer_id=100, producer_epoch=0, base_sequence=0,
+                   transactional=True),
+        marker_batch(5, 100, 0, CONTROL_COMMIT, leader_epoch=0),
+        # Stale fork written by the old leader after the epoch boundary.
+        data_batch([rec(6, "shape", "stale-fork"), rec(7, "temp", "stale")],
+                   leader_epoch=0),
+        marker_batch(8, 100, 0, CONTROL_COMMIT, leader_epoch=0),
+    ]
+    return b"".join(parts)
+
+
+def build_catchup_recovery_sample():
+    """The new leader's catch-up .log for :func:`build_fork_recovery_sample`.
+
+    It repeats offset 0 with *identical* bytes (must be skipped), then adds
+    new epoch-1 batches at increasing offsets 6, 7 and 8.  Recovery adopts
+    only the new batches and the result re-parses cleanly.
+    """
+    fork = build_fork_recovery_sample()
+    first_len = 12 + struct.unpack_from(">i", fork, 8)[0]
+    # Reuse the exact first batch bytes so recovery must classify it as a
+    # duplicate (same offset, same bytes) and skip it.
+    duplicate = fork[:first_len]
+    parts = [
+        duplicate,
+        data_batch([rec(6, "shape", "hexagon")], leader_epoch=1),
+        data_batch([rec(7, "temp", "hot"), rec(8, "taste", "sweet")],
+                   leader_epoch=1, producer_id=100, producer_epoch=1,
+                   base_sequence=0, transactional=True),
+        marker_batch(9, 100, 1, CONTROL_COMMIT, leader_epoch=1),
+    ]
+    return b"".join(parts)
+
+
 SAMPLES = [
     ("good-interleaved", "交错事务与墓碑（合法）",
      "提交/中止/未决事务、epoch 顶替、gzip、墓碑全部交错的合法段",
@@ -253,6 +339,19 @@ SAMPLES = [
     ("bad-gzip", "gzip 载荷损坏",
      "CRC 正确但 gzip 解压失败",
      build_gzip_bad_segment),
+    ("recover-half-tail", "半写尾批（可恢复）",
+     "完整批之后只写入了半截批头；恢复仅裁掉这一段半写尾批，"
+     "可选 leaderEpoch 表为 [[0,0]]",
+     lambda: _with_epochs(build_half_tail_recovery_sample(), [[0, 0]])),
+    ("recover-fork", "跨纪元分叉（可恢复）",
+     "偏移 6 起已属 leaderEpoch 1，但段内仍是旧主 epoch 0 的完整批与"
+     "已提交事务；按 epoch 表 [[0,0],[6,1]] 从偏移 6 截断并回退更高位点",
+     lambda: _with_epochs(build_fork_recovery_sample(),
+                          [[0, 0], [6, 1]])),
+    ("recover-catchup", "追平 .log（配合跨纪元分叉）",
+     "对偏移 0 的重复批（同字节）跳过，追加 epoch 1 的新批 6-9；"
+     "通过恢复接口的 catch_up 字段使用",
+     build_catchup_recovery_sample),
 ]
 
 
@@ -263,12 +362,14 @@ def generate_all(directory):
         path = os.path.join(directory, name + ".log")
         data = builder()
         with open(path, "wb") as fh:
-            fh.write(data)
+            fh.write(bytes(data))
         manifest.append({
             "name": name,
             "title": title,
             "description": description,
             "file": name + ".log",
             "size": len(data),
+            "leader_epochs": [list(e) for e in
+                              getattr(data, "leader_epochs", [])],
         })
     return manifest

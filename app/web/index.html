@@ -118,6 +118,22 @@ a { color: var(--accent); }
 .plan-action-DROP { color: var(--bad); }
 .plan-action-REWRITE { color: var(--warn); }
 input[type="number"] { width: 130px; }
+textarea {
+  font: 12px ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  color: var(--text); background: var(--panel-2);
+  border: 1px solid var(--line); border-radius: 6px; padding: 8px;
+  width: 100%; min-height: 64px; resize: vertical;
+}
+.epoch-table input[type="number"] { width: 110px; }
+.epoch-row { display: flex; gap: 6px; margin-bottom: 6px; }
+.snap-card { border: 1px solid var(--line); border-radius: 8px;
+  padding: 10px 12px; margin-bottom: 8px; background: var(--panel-2); }
+.snap-card.readonly { border-left: 3px solid var(--accent); }
+.snap-card .t { font-weight: 600; }
+.tabs { display: flex; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
+.tabs button.on { background: #23598f; border-color: #2f72b8; }
+.ok-box { border: 1px solid var(--good); background: #14301f;
+  border-radius: 8px; padding: 10px 12px; margin-bottom: 10px; }
 </style>
 </head>
 <body>
@@ -164,31 +180,79 @@ input[type="number"] { width: 130px; }
         修改位移或卸载分区都不会中断已经开始的压实文件下载。
       </p>
     </section>
+
+    <section class="panel">
+      <h2>④ 副本恢复（断电换主）</h2>
+      <p class="muted" style="font-size:12px;margin-top:0">
+        仅裁掉半写尾批（不足 61 字节的批头，或合法批头声明的载荷未收齐）；
+        其他损坏一律报批号、偏移与原因，且原文件不变。
+      </p>
+      <div style="margin-bottom:8px">
+        <div class="row" style="margin-bottom:6px">
+          <b>可选 leaderEpoch 起始偏移表</b>
+          <span class="tag">递增；批内偏移归起始不大于它的末项</span>
+        </div>
+        <div id="epochRows"></div>
+        <div class="row">
+          <button id="addEpochBtn">+ 添加行</button>
+          <button id="useHintBtn">采用样本/挂载提示表</button>
+        </div>
+      </div>
+      <div style="margin-bottom:8px">
+        <div class="row" style="margin-bottom:6px">
+          <b>可选追平 .log</b>
+          <input type="file" id="catchupInput" accept=".log,application/octet-stream">
+          <button id="useCatchupSampleBtn">用样本追平文件</button>
+        </div>
+        <span class="tag" id="catchupStatus">未选择追平文件</span>
+      </div>
+      <div class="row" style="margin-bottom:8px">
+        <button id="recoverPlanBtn">预览恢复（不改动）</button>
+        <button class="primary" id="recoverBtn">执行恢复</button>
+      </div>
+      <div id="recoverView"></div>
+    </section>
+
+    <section class="panel">
+      <h2>⑤ 只读快照</h2>
+      <div class="row" style="margin-bottom:10px">
+        <input id="snapshotName" placeholder="快照名称（可选）">
+        <button class="primary" id="snapshotBtn">为当前分区建快照</button>
+        <button id="refreshSnapshotsBtn">刷新快照</button>
+      </div>
+      <p class="muted" style="font-size:12px;margin-top:0">
+        快照固定已解析批次、事务、已提交键值与原始 .log 段；恢复、改位点、
+        压实或卸载都不会改动快照内容。删除快照后，已开始的下载仍会传完，
+        旧段文件随后清理。
+      </p>
+      <div id="snapshotList"></div>
+      <div id="snapshotView"></div>
+    </section>
   </div>
 
   <div>
     <section class="panel">
-      <h2>④ 分区总览</h2>
+      <h2>⑥ 分区总览</h2>
       <div id="overview"><p class="muted">挂载后显示批次、错误与事务总览。</p></div>
     </section>
 
     <section class="panel">
-      <h2>⑤ 批次视图（含非法 / 低 epoch 报批号、偏移与原因）</h2>
+      <h2>⑦ 批次视图（含非法 / 低 epoch 报批号、偏移与原因）</h2>
       <div id="batchView"></div>
     </section>
 
     <section class="panel">
-      <h2>⑥ 已提交键值视图</h2>
+      <h2>⑧ 已提交键值视图</h2>
       <div id="kvView"></div>
     </section>
 
     <section class="panel">
-      <h2>⑦ 事务视图</h2>
+      <h2>⑨ 事务视图</h2>
       <div id="txnView"></div>
     </section>
 
     <section class="panel">
-      <h2>⑧ 压实计划与导出</h2>
+      <h2>⑩ 压实计划与导出</h2>
       <div class="row" style="margin-bottom:10px">
         <button class="primary" id="planBtn">生成压实计划（预览）</button>
         <button class="primary" id="compactBtn">导出压实 .log</button>
@@ -206,6 +270,8 @@ const $ = (id) => document.getElementById(id);
 let currentMount = null;
 let samples = [];
 let pollTimer = null;
+let catchupBytesB64 = null;   // raw catch-up .log, base64 for the API
+let selectedSnapshot = null;
 
 function toast(msg, kind="ok") {
   const el = document.createElement("div");
@@ -313,15 +379,270 @@ async function selectMount(mountId) {
   if (!m) return;
   const off = m.groups[$("groupInput").value] ?? m.groups.default ?? 0;
   $("offsetInput").value = off;
+  setEpochRows(m.leader_epochs || []);
+  $("recoverView").innerHTML = "";
   await renderOverview();
   await renderBatches();
   await renderKv();
   await renderTxns();
   $("planView").innerHTML = '<p class="muted">点击“生成压实计划”预览。</p>';
   await renderJobs();
+  await renderSnapshots();
 }
 window.selectMount = selectMount;
 window.mountSample = mountSample;
+window.selectSnapshot = selectSnapshot;
+window.deleteSnapshot = deleteSnapshot;
+
+// ---------------------------------------------------------------------------
+// Recovery (leader epoch table, catch-up .log, plan/apply)
+// ---------------------------------------------------------------------------
+function epochRow(start, epoch) {
+  const div = document.createElement("div");
+  div.className = "epoch-row";
+  div.innerHTML = `<input type="number" min="0" placeholder="start_offset" value="${start ?? ""}">
+    <input type="number" min="0" placeholder="leader_epoch" value="${epoch ?? ""}">
+    <button class="danger" title="删除该行">×</button>`;
+  div.querySelector("button").onclick = () => div.remove();
+  return div;
+}
+function setEpochRows(table) {
+  const box = $("epochRows");
+  box.innerHTML = "";
+  if (!table || !table.length) {
+    box.innerHTML = '<p class="muted" style="font-size:12px">未设置（不做纪元截断）。</p>';
+    return;
+  }
+  box.innerHTML = "";
+  table.forEach(([s, e]) => box.appendChild(epochRow(s, e)));
+}
+function getEpochTable() {
+  const rows = [...$("epochRows").querySelectorAll(".epoch-row")];
+  const out = [];
+  for (const row of rows) {
+    const inputs = row.querySelectorAll("input");
+    const s = inputs[0].value.trim(), e = inputs[1].value.trim();
+    if (s === "" && e === "") continue;
+    if (s === "" || e === "") throw new Error("纪元表每行都需填起始偏移与 epoch");
+    out.push([parseInt(s, 10), parseInt(e, 10)]);
+  }
+  return out.length ? out : null;
+}
+$("addEpochBtn").onclick = () => {
+  if ($("epochRows").querySelector("p")) $("epochRows").innerHTML = "";
+  $("epochRows").appendChild(epochRow("", ""));
+};
+$("useHintBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  const m = (await api("/api/mounts")).mounts.find(x => x.id === currentMount);
+  if (!m || !(m.leader_epochs || []).length)
+    return toast("该挂载没有纪元提示表；样本 recover-fork 自带 [[0,0],[6,1]]", "err");
+  setEpochRows(m.leader_epochs);
+  toast("已采用挂载的纪元提示表");
+};
+$("catchupInput").onchange = async () => {
+  const f = $("catchupInput").files[0];
+  if (!f) { catchupBytesB64 = null; $("catchupStatus").textContent = "未选择追平文件"; return; }
+  const buf = new Uint8Array(await f.arrayBuffer());
+  let bin = "";
+  for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+  catchupBytesB64 = btoa(bin);
+  $("catchupStatus").textContent = `已选择 ${f.name}（${fmtBytes(buf.length)}）`;
+};
+$("useCatchupSampleBtn").onclick = async () => {
+  try {
+    const res = await fetch("/api/samples/recover-catchup/download");
+    if (!res.ok) throw new Error("无法获取追平样本");
+    const buf = new Uint8Array(await res.arrayBuffer());
+    let bin = "";
+    for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+    catchupBytesB64 = btoa(bin);
+    $("catchupStatus").textContent =
+      `已载入样本 recover-catchup.log（${fmtBytes(buf.length)}）`;
+  } catch (e) { toast(e.message, "err"); }
+};
+async function recoveryRequest(apply) {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  let epochTable;
+  try { epochTable = getEpochTable(); } catch (e) { return toast(e.message, "err"); }
+  const body = {};
+  if (epochTable) body.leader_epochs = epochTable;
+  if (catchupBytesB64) body.catchup = catchupBytesB64;
+  const url = `/api/mounts/${currentMount}/recover` + (apply ? "" : "/plan");
+  try {
+    const res = await fetch(url, {
+      method: "POST", headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(body)});
+    const data = await res.json();
+    if (!res.ok) { renderRecoveryFailure(data); return; }
+    if (!apply && !data.changed) {
+      $("recoverView").innerHTML = `<div class="ok-box">
+        <b>无需恢复。</b>未发现半写尾批或纪元不符的批；原文件保持不变。</div>`;
+      return;
+    }
+    renderRecoveryReport(data, apply);
+    if (apply) {
+      const target = currentMount;
+      await refreshMounts();
+      await selectMount(target);
+      // Re-render the applied report: selectMount clears the panel.
+      renderRecoveryReport(data, true);
+    }
+  } catch (e) { toast(e.message, "err"); }
+}
+$("recoverPlanBtn").onclick = () => recoveryRequest(false);
+$("recoverBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  if (!confirm("执行恢复会原子替换分区段文件；快照不受影响。继续？")) return;
+  await recoveryRequest(true);
+};
+function renderRecoveryFailure(data) {
+  const d = data.detail || {};
+  $("recoverView").innerHTML = `<div class="error-box">
+    <b>恢复被拒绝，原文件保持不变：</b><br>
+    原因 <span class="mono">${esc(d.reason || "ERROR")}</span> ·
+    批号 ${d.batch_index ?? "-"} · 偏移 ${d.offset ?? "-"} ·
+    字节位置 ${d.position ?? "-"}<br>${esc(data.error || d.message || "")}
+  </div>`;
+}
+function renderRecoveryReport(r, applied) {
+  const t = r.truncation;
+  const trunc = t ? `<div class="warn-box">
+      <b>截断：</b><span class="mono">${esc(t.reason)}</span>
+      · 位置 ${t.position ?? "-"} · 批号 ${t.batch_index ?? "-"}
+      · 滚回基偏移 ${t.base_offset ?? "-"}
+      · 移除完整批 ${t.complete_batches_dropped ?? 0} 个<br>
+      ${esc(t.message || "")}
+    </div>` : `<p class="muted">未发生截断。</p>`;
+  const rollback = r.rolled_back_groups && Object.keys(r.rolled_back_groups).length
+    ? `<p>回退的消费组位点：<span class="mono">${esc(JSON.stringify(r.rolled_back_groups))}</span></p>`
+    : "";
+  $("recoverView").innerHTML = `
+    <div class="${applied ? "ok-box" : "warn-box"}">
+      ${applied ? "<b>恢复已生效。</b>" : "<b>恢复预览（未改动原文件）。</b>"}
+      ${r.changed ? "" : " 无需恢复。"}
+    </div>
+    ${trunc}
+    <ul style="margin:6px 0 0 18px;padding:0;font-size:12.5px">
+      <li>截断字节：<span class="mono">${r.truncated_bytes ?? 0}</span></li>
+      <li>追平采用批数：<span class="mono">${r.adopted_batches ?? 0}</span>
+        （${fmtBytes(r.adopted_bytes || 0)}）·
+        同偏移同字节跳过：<span class="mono">${(r.skipped_duplicates || []).length}</span></li>
+      <li>纪元表：<span class="mono">${esc(JSON.stringify(r.epoch_table || []))}</span></li>
+    </ul>
+    ${rollback}
+    ${r.summary ? `<p>恢复后：${r.summary.batch_count} 批 · 下一偏移 ${r.summary.next_offset}
+      · 事务 ${r.summary.transaction_count} 组</p>` : ""}
+    ${r.transactions ? `<details><summary>恢复后事务 / 生产者 epoch</summary>
+      <div class="table-wrap"><table>
+      <tr><th>生产者</th><th>epoch</th><th>首偏移</th><th>末偏移</th>
+        <th>标记偏移</th><th>状态</th></tr>
+      ${r.transactions.map(x => `<tr><td class="mono">${x.producer_id}</td>
+        <td class="mono">${x.producer_epoch}</td>
+        <td class="mono">${x.first_offset}</td>
+        <td class="mono">${x.last_offset}</td>
+        <td class="mono">${x.marker_offset ?? "-"}</td>
+        <td>${badge(x.state)}</td></tr>`).join("")}</table></div>
+      <p class="muted" style="font-size:12px">最大 epoch：
+        <span class="mono">${esc(JSON.stringify(r.max_producer_epoch || {}))}</span></p>
+      </details>` : ""}`;
+}
+
+// ---------------------------------------------------------------------------
+// Read-only snapshots
+// ---------------------------------------------------------------------------
+async function renderSnapshots() {
+  const data = await api("/api/snapshots");
+  if (!data.snapshots.length) {
+    $("snapshotList").innerHTML = '<p class="muted">暂无快照。</p>';
+    return;
+  }
+  $("snapshotList").innerHTML = data.snapshots.map(s => `
+    <div class="snap-card readonly">
+      <div class="t mono">${esc(s.name || s.id)}</div>
+      <div class="tag">${esc(s.id)} · 分区 ${esc(s.mount_id || "-")}
+        · ${fmtBytes(s.size)} · ${s.summary ? s.summary.batch_count : "?"} 批
+        · ${new Date((s.created_at || 0) * 1000).toLocaleString()}</div>
+      <div class="row" style="margin-top:6px">
+        <button onclick="selectSnapshot('${esc(s.id)}')">只读打开</button>
+        <a href="${esc(s.download_url)}" download>下载原段（Range）</a>
+        <button class="danger" onclick="deleteSnapshot('${esc(s.id)}')">删除快照</button>
+      </div>
+    </div>`).join("");
+}
+async function selectSnapshot(snapshotId) {
+  selectedSnapshot = snapshotId;
+  const s = await api(`/api/snapshots/${snapshotId}`);
+  const sum = s.summary || {};
+  const fatal = sum.fatal ? `<div class="error-box"><b>快照捕获时的致命错误：</b>
+      原因 <span class="mono">${esc(sum.fatal.reason)}</span> ·
+      批号 ${sum.fatal.batch_index ?? "-"} · 偏移 ${sum.fatal.offset ?? "-"} ·
+      位置 ${sum.fatal.position ?? "-"}</div>` : "";
+  const kvRows = (s.committed || []).map(r => `<tr>
+      <td class="mono">${r.offset}</td>
+      <td class="kv-key">${textOrB64(r.key_text, r.key_b64 || "")}</td>
+      <td>${r.tombstone ? '<span class="tombstone">墓碑</span>'
+        : textOrB64(r.value_text, r.value_b64 || "")}</td></tr>`).join("");
+  const batchRows = (s.batches || []).map(b => `<tr>
+      <td class="mono">${b.index}</td>
+      <td class="mono">${b.base_offset}–${b.last_offset}</td>
+      <td>${esc(b.compression)}</td>
+      <td>${b.is_control ? "控制批" : b.is_transactional ? "事务数据" : "普通"}</td>
+      <td class="mono">${b.producer_id} / ep ${b.producer_epoch}</td>
+      <td>${badge(b.state)}
+        ${(b.warnings || []).map(w => `<div class="tag" style="color:var(--warn)">⚠ ${esc(w)}</div>`).join("")}</td>
+    </tr>`).join("");
+  $("snapshotView").innerHTML = `
+    <div class="ok-box"><b>只读快照 ${esc(s.name || s.id)}</b>
+      <span class="tag">（固定于创建时刻，不受恢复/位点/压实/卸载影响）</span></div>
+    ${fatal}
+    <div class="stat-grid" style="margin-bottom:10px">
+      <div class="stat"><div class="n">${fmtBytes(sum.file_size || s.size)}</div><div class="l">段大小</div></div>
+      <div class="stat"><div class="n">${sum.batch_count ?? 0}</div><div class="l">完整批数</div></div>
+      <div class="stat"><div class="n">${sum.next_offset ?? 0}</div><div class="l">下一偏移</div></div>
+      <div class="stat"><div class="n">${(s.transactions || []).length}</div><div class="l">事务组</div></div>
+    </div>
+    <p class="muted" style="font-size:12px">快照位点：
+      <span class="mono">${esc(JSON.stringify(s.groups || {}))}</span> ·
+      纪元表 <span class="mono">${esc(JSON.stringify(s.leader_epochs || []))}</span></p>
+    <details><summary>已提交键值（${(s.committed || []).length}${s.committed_truncated ? "+（已截断）" : ""}）</summary>
+      <div class="table-wrap"><table>
+        <tr><th>偏移</th><th>键</th><th>已提交值</th></tr>${kvRows}</table></div>
+    </details>
+    <details><summary>已解析批次（${(s.batches || []).length}${s.batches_truncated ? "+（已截断）" : ""}）</summary>
+      <div class="table-wrap"><table>
+        <tr><th>批号</th><th>偏移区间</th><th>压缩</th><th>类型</th>
+          <th>生产者 / epoch</th><th>状态 / 告警</th></tr>${batchRows}</table></div>
+    </details>
+    <details><summary>事务（${(s.transactions || []).length}）</summary>
+      <pre class="mono" style="font-size:12px;white-space:pre-wrap">${esc(JSON.stringify(s.transactions || [], null, 2))}</pre>
+    </details>`;
+}
+async function deleteSnapshot(snapshotId) {
+  if (!confirm("删除快照 " + snapshotId + "？已开始的原段下载仍会传完。")) return;
+  try {
+    await api(`/api/snapshots/${snapshotId}`, {method: "DELETE"});
+    if (selectedSnapshot === snapshotId) {
+      selectedSnapshot = null;
+      $("snapshotView").innerHTML = "";
+    }
+    await renderSnapshots();
+    toast("快照已删除；进行中的下载不受影响");
+  } catch (e) { toast(e.message, "err"); }
+}
+$("snapshotBtn").onclick = async () => {
+  if (!currentMount) return toast("请先挂载分区", "err");
+  try {
+    const name = $("snapshotName").value.trim() || null;
+    const snap = await api(`/api/mounts/${currentMount}/snapshots`,
+      {method: "POST", body: JSON.stringify({name})});
+    $("snapshotName").value = "";
+    await renderSnapshots();
+    await selectSnapshot(snap.id);
+    toast("快照已创建：" + snap.id);
+  } catch (e) { toast(e.message, "err"); }
+};
+$("refreshSnapshotsBtn").onclick = renderSnapshots;
 
 function renderFatal(summary) {
   if (!summary.fatal) return "";
@@ -448,8 +769,9 @@ $("unmountBtn").onclick = async () => {
   await fetch(`/api/mounts/${currentMount}`, {method: "DELETE"});
   currentMount = null;
   await refreshMounts();
-  ["overview","batchView","kvView","txnView","planView"].forEach(id =>
-    $(id).innerHTML = '<p class="muted">—</p>');
+  ["overview","batchView","kvView","txnView","planView","recoverView",
+   "snapshotView"].forEach(id => $(id).innerHTML = '<p class="muted">—</p>');
+  setEpochRows([]);
   toast("分区已卸载");
 };
 $("planBtn").onclick = async () => {

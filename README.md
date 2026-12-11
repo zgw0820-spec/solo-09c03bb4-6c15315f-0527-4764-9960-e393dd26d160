@@ -11,8 +11,48 @@
 - 所有记录必须带 **非空键**（空键/`null` 键按致命错误拒绝）。
 - 解析是防御式的：遇到损坏批次即停止，并给出**批号、偏移、字节位置和
   机器可读原因**；进程保持存活、已挂载状态不被修改。
-- 提供确定性样本：交错事务/墓碑合法样本，以及坏魔数、CRC32C 失配、越界、
-  位移倒挂、坏控制批、断尾、gzip 损坏等样本。
+- 提供确定性样本：交错事务/墓碑合法样本，坏魔数、CRC32C 失配、越界、
+  位移倒挂、坏控制批、断尾、gzip 损坏等样本，以及电源故障换主用的
+  **半写尾批**、**跨纪元分叉**与**追平 .log** 恢复样本。
+
+## 副本恢复（断电换主）
+
+工作台对单个分区执行“先规划、后原子替换”的恢复，原文件在任何校验失败时
+保持不变：
+
+1. **只裁半写尾批**：仅当段尾不足 61 字节（批头未写全），或段尾存在一个
+   结构合法的批头、但声明的载荷未收齐时，才截掉该尾段。坏魔数、CRC 失配、
+   位移倒挂、坏记录、坏控制批、gzip 损坏、越界且批头不合法等，一律按
+   批号 / 偏移 / 原因拒绝，挂载状态不变。
+2. **按新主纪元截分叉**（可选）：提供递增的 leaderEpoch 起始偏移表
+   （`[[start_offset, leader_epoch], ...]`）。批内偏移归属“起始偏移不大于
+   它的末项”；遇到首个 `partitionLeaderEpoch` 与表不符的批，就从该批基
+   偏移截断。
+3. **接可选追平 `.log`**（可选）：追平批若与已保留批**同偏移且同字节**则
+   跳过；其余新批必须偏移严格递增、以原编码解析合法、且符合纪元表。
+   任何内容冲突、偏移回退或纪元不符都报批号、偏移和原因并拒绝。
+4. **生效后**重新解析段文件，因而事务分组与每个生产者的最大 epoch 按存活
+   数据重算；若截掉了完整批，所有高于“截断基偏移”的消费组位点回退到该
+   基偏移（响应中给出 `rolled_back_groups`）。
+5. 恢复写入先落到同目录 `*.tmp` 并 `fsync`，再 `os.replace` 原子换入；
+   重启会清理遗留临时件。
+
+界面中的“副本恢复”面板可逐行编辑纪元表、上传或一键载入追平样本，并先用
+“预览恢复”查看截断位置与批号而不改动文件。
+
+## 只读快照
+
+- 对分区建快照会固定：原始 `.log` 段字节、已解析批次清单（偏移区间、头部
+  字段、可见性状态、告警）、事务视图、已提交键值视图、消费组位点与纪元表。
+- **恢复、改位点、压实、卸载都不会改动快照**；快照可只读浏览，也可按
+  Range 下载原段。
+- 删除快照后，已开始的下载仍会把文件传完（打开的文件描述符独立于目录项），
+  随后旧段文件即被清理。
+
+## 重启持久化
+
+挂载、消费组位点、纪元表、快照与作业元数据持久化在 `data/state.json`；重启
+后重新挂载 `data/mounts/*.log` 并恢复快照列表，同时清理所有 `*.tmp` 残留。
 
 ## 事务可见性规则
 
@@ -99,6 +139,27 @@ PYTHONPATH=. python -m app.cli compact segment.log compacted.log \
 | GET | `/api/jobs` / `/api/jobs/{id}` | 作业列表 / 详情 |
 | GET | `/api/jobs/{id}/download` | 下载压实 `.log`（支持 Range） |
 | DELETE | `/api/mounts/{id}` | 卸载分区（不影响进行中的下载） |
+| POST | `/api/mounts/{id}/recover/plan` | 恢复预览（`leader_epochs` / `catchup`） |
+| POST | `/api/mounts/{id}/recover` | 执行恢复（原子替换原段） |
+| PUT | `/api/mounts/{id}/leader-epochs` | 保存可选纪元表提示 |
+| POST | `/api/mounts/{id}/snapshots` | 创建只读快照 |
+| GET | `/api/snapshots` | 快照列表（含冻结摘要） |
+| GET | `/api/snapshots/{id}` | 快照只读详情（批次/事务/已提交 KV） |
+| GET | `/api/snapshots/{id}/download` | 下载快照原段（支持 Range） |
+| DELETE | `/api/snapshots/{id}` | 删除快照（进行中的下载不受影响） |
+| GET | `/api/samples/{name}/download` | 下载样本 `.log`（含追平样本） |
+
+恢复请求体示例：
+
+```json
+{
+  "leader_epochs": [[0, 0], [6, 1]],
+  "catchup": "<追平 .log 的 base64>"
+}
+```
+
+`leader_epochs` / `catchup` 均可省略；省略 `leader_epochs` 时使用挂载上保存的
+提示表。`recover/plan` 只返回截断/采用/冲突信息，绝不写文件。
 
 ## 代码结构
 
@@ -107,13 +168,14 @@ app/
   crc32c.py      纯 Python CRC32C（可选 google-crc32c 加速）
   codec.py       magic v2 批/记录编解码、零拷贝 Batch、gzip
   segment.py     防御式段解析、校验、事务分析
+  recovery.py    半写尾裁切、纪元截断、追平合并、原子恢复计划
   compaction.py  压实上界、动作规划、流式安全导出
-  samples.py     合法与损坏样本生成器
-  store.py       挂载/消费组/作业的线程安全注册表
+  samples.py     合法、损坏与恢复样本生成器
+  store.py       挂载/消费组/快照/作业注册表与重启持久化
   server.py      标准库 HTTP API + 静态网页
   cli.py         命令行 inspect / compact
-  web/index.html 单页工作台界面
-tests/           unittest 端到端测试（31 项）
+  web/index.html 单页工作台界面（含恢复与只读快照）
+tests/           unittest 端到端测试
 scripts/         容器入口
 ```
 
@@ -125,4 +187,6 @@ python3 -I -m unittest discover -s tests -v
 
 覆盖：varint/CRC 向量、编解码往返、全部损坏样本原因、事务可见性与低 epoch
 告警、压实上界/删除/去重/空事务/逐字复制、重导入一致性、HTTP 上传与 Range
-下载、卸载不中断下载、32 MiB 内存增幅上限。
+下载、卸载不中断下载、半写尾批裁切、纪元分叉截断与位点回退、追平去重与冲突
+拒绝、快照冻结与删除后传完再清理、重启保留挂载/位点/快照并清临时件、
+32 MiB 内存增幅上限。
